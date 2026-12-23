@@ -25,35 +25,17 @@ try {
 } catch {}
 
 // ------------------------------------------------------------------
-// MODES D'EXÉCUTION (1..5 + manuel/auto)
+// AUTOMATISATION NATIVE (sans extension ni overlay)
 // ------------------------------------------------------------------
 const MANUAL_MODE =
     process.argv.includes('--manual') ||
     process.env.MANUAL_MODE === '1';
 
-const modeArg = process.argv.find(a => ['1', '2', '3', '4', '5'].includes(a)) || '1';
-const mode = parseInt(modeArg, 10);
-let mainShow = true;
-let youtubeShow = true;
-let onlyYoutubeMode = false;
-
-if (mode === 1) { mainShow = true; youtubeShow = true; }
-else if (mode === 2) { mainShow = false; youtubeShow = false; }
-else if (mode === 3) { mainShow = false; youtubeShow = true; }
-else if (mode === 4) { mainShow = true; youtubeShow = false; }
-else if (mode === 5) {
-    onlyYoutubeMode = true;
-    mainShow = false;
-    youtubeShow = true;
-}
-
 const PLATFORM_HOST = 'pr.social';
 const INSTAGRAM_HOST = 'instagram.com';
 const TARGET_URL = 'https://pr.social/tasks';
-const YOUTUBE_HOME = 'https://www.youtube.com/';
 const FOLLOW_RETURN_MS = 1000;
 const FOLLOW_CLOSE_MS = 10000;
-const MAX_TIME_IN_YOUTUBE = 180000;
 
 // ------------------------------------------------------------------
 // SWITCHES ANTI-DÉTECTION / WEBRTC / AUTOPLAY
@@ -79,9 +61,7 @@ if (Math.random() > 0.5) {
 // ÉTAT GLOBAL
 // ------------------------------------------------------------------
 let mainWindow = null;
-let youtubeWindow = null;
 let youtubeDirectWindow = null;
-let youtubeForceCloseTimeout = null;
 let currentProxy = null;
 let aProxies = [];
 let bProxies = [];
@@ -115,6 +95,7 @@ const CONFIG_MAIN_PATH = path.join(__dirname, 'window-main.json');
 const PROXY_PATH = path.join(__dirname, 'proxy.txt');
 const DELAY_PATH = path.join(__dirname, 'time.txt');
 const GEO_CACHE_PATH = path.join(__dirname, 'geo-cache.json');
+const YOUTUBE_HOME = 'https://www.youtube.com/';
 
 const COUNTRY_LANGUAGES = {
     AU: ['en-AU', 'en'], US: ['en-US', 'en'], GB: ['en-GB', 'en'], CA: ['en-CA', 'en', 'fr-CA'],
@@ -192,8 +173,14 @@ function attachConsoleForwarding(win) {
 
     const winId = win.id;
     const wc = win.webContents;
-    const onConsole = (_event, level, message, line, sourceId) => {
+    const onConsole = (eventOrDetails, levelArg, messageArg, lineArg, sourceIdArg) => {
         if (win.isDestroyed() || wc.isDestroyed()) return;
+        const isParamsObj = eventOrDetails && typeof eventOrDetails === 'object' && 'message' in eventOrDetails;
+        const level = isParamsObj ? (eventOrDetails.level ?? 0) : (levelArg ?? 0);
+        const message = isParamsObj ? eventOrDetails.message : messageArg;
+        const line = isParamsObj ? eventOrDetails.lineNumber : lineArg;
+        const sourceId = isParamsObj ? eventOrDetails.sourceId : sourceIdArg;
+
         const url = wc.getURL() || '';
         if (!url.includes(PLATFORM_HOST) && !url.includes(INSTAGRAM_HOST)) return;
         const cleanMsg = String(message || '').trim();
@@ -201,7 +188,7 @@ function attachConsoleForwarding(win) {
 
         const tag = url.includes(INSTAGRAM_HOST) ? 'ig' : 'task';
         if (level >= 2) {
-            log('error', `[win#${winId}] ${cleanMsg} (${sourceId || 'page'}:${line})`);
+            log('error', `[win#${winId}] ${cleanMsg} (${sourceId || 'page'}:${line || 0})`);
         } else {
             log(tag, `[win#${winId}] ${cleanMsg}`);
         }
@@ -213,6 +200,28 @@ function attachConsoleForwarding(win) {
             if (!wc.isDestroyed()) wc.removeListener('console-message', onConsole);
         } catch {}
     });
+}
+
+// ------------------------------------------------------------------
+// CSP BYPASS SUR PR.SOCIAL (POUR L'INJECTION NATIVE DU RUNNER)
+// ------------------------------------------------------------------
+function installCspBypassForPlatform() {
+    const ses = session.defaultSession;
+    if (!ses?.webRequest || ses.__igCspBypassInstalled) return;
+    ses.__igCspBypassInstalled = true;
+
+    ses.webRequest.onHeadersReceived(
+        { urls: [`*://*.${PLATFORM_HOST}/*`, `*://${PLATFORM_HOST}/*`] },
+        (details, callback) => {
+            const headers = { ...(details.responseHeaders || {}) };
+            for (const key of Object.keys(headers)) {
+                if (key.toLowerCase() === 'content-security-policy') {
+                    delete headers[key];
+                }
+            }
+            callback({ cancel: false, responseHeaders: headers });
+        }
+    );
 }
 
 // ------------------------------------------------------------------
@@ -276,7 +285,7 @@ ipcMain.on('ig:follow-clicked', (event, payload = {}) => {
     log('ig', `Action "${payload?.label || 'action'}" sur fenêtre #${winId} → retour ${FOLLOW_RETURN_MS}ms, fermeture ${FOLLOW_CLOSE_MS}ms`);
 
     const returnTimer = setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainShow) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
             if (!mainWindow.isVisible()) mainWindow.show();
             mainWindow.focus();
         }
@@ -533,9 +542,7 @@ async function saveMainWindowConfig() {
 }
 
 async function saveYouTubeWindowConfig() {
-    const target = (youtubeDirectWindow && !youtubeDirectWindow.isDestroyed())
-        ? youtubeDirectWindow
-        : ((youtubeWindow && !youtubeWindow.isDestroyed()) ? youtubeWindow : null);
+    const target = (youtubeDirectWindow && !youtubeDirectWindow.isDestroyed()) ? youtubeDirectWindow : null;
     if (!target) return;
     savedYouTubeConfig = { ...target.getBounds(), maximized: target.isMaximized() };
     await fsPromises.writeFile(CONFIG_YT_PATH, JSON.stringify(savedYouTubeConfig, null, 2));
@@ -570,9 +577,8 @@ function toggleAutomation() {
 
 function updateMenu() {
     const geo = currentGeoInfo ? ` (${currentGeoInfo.country}/${currentGeoInfo.timezone})` : '';
-    const modeLabel = MANUAL_MODE ? `MODE ${mode} [MANUEL]` : `MODE ${mode} [${automationEnabled ? 'AUTO' : 'PAUSE'}]`;
     Menu.setApplicationMenu(Menu.buildFromTemplate([
-        { label: `🤖 ${instanceName} — ${modeLabel}${geo}`, enabled: false },
+        { label: `🤖 ${instanceName} [${automationEnabled ? 'AUTO' : 'PAUSE'}]${geo}`, enabled: false },
         { label: `Proxy: ${currentProxy ? `${currentProxy.host}:${currentProxy.port}` : 'Direct'}`, enabled: false },
         {
             label: 'Actions',
@@ -607,60 +613,7 @@ function registerSecondaryWindow(win) {
     win.on('closed', () => {
         secondaryWindowsByWcId.delete(win.webContents.id);
         clearIgTimers(win.id);
-        if (youtubeWindow === win) youtubeWindow = null;
-        if (youtubeDirectWindow === win) {
-            youtubeDirectWindow = null;
-            if (onlyYoutubeMode) app.quit();
-        }
     });
-}
-
-function openYoutubeDirect(youtubeUrl) {
-    if (youtubeDirectWindow && !youtubeDirectWindow.isDestroyed()) {
-        youtubeDirectWindow.loadURL(youtubeUrl);
-        if (youtubeShow) youtubeDirectWindow.focus();
-        return;
-    }
-
-    youtubeDirectWindow = new BrowserWindow({
-        width: 1280,
-        height: 720,
-        show: youtubeShow,
-        webPreferences: {
-            nodeIntegration: false,
-            contextIsolation: true,
-            sandbox: false,
-            preload: path.join(__dirname, 'preload.js')
-        }
-    });
-
-    if (savedYouTubeConfig) {
-        try {
-            if (savedYouTubeConfig.maximized) youtubeDirectWindow.maximize();
-            else youtubeDirectWindow.setBounds(savedYouTubeConfig);
-        } catch {
-            youtubeDirectWindow.center();
-        }
-    } else {
-        youtubeDirectWindow.center();
-    }
-
-    registerSecondaryWindow(youtubeDirectWindow);
-    youtubeDirectWindow.loadURL(youtubeUrl);
-    resetYoutubeTimeout();
-}
-
-function resetYoutubeTimeout() {
-    if (youtubeForceCloseTimeout) {
-        clearTimeout(youtubeForceCloseTimeout);
-        youtubeForceCloseTimeout = null;
-    }
-    if (MANUAL_MODE || !youtubeDirectWindow || youtubeDirectWindow.isDestroyed()) return;
-    youtubeForceCloseTimeout = setTimeout(() => {
-        if (youtubeDirectWindow && !youtubeDirectWindow.isDestroyed()) {
-            youtubeDirectWindow.close();
-        }
-    }, MAX_TIME_IN_YOUTUBE);
 }
 
 async function createWindow() {
@@ -668,15 +621,9 @@ async function createWindow() {
     await loadCookiesFromFile(COOKIES_PATH, PLATFORM_HOST);
     await loadCookiesFromFile(IG_COOKIES_PATH, INSTAGRAM_HOST);
 
-    if (onlyYoutubeMode) {
-        openYoutubeDirect(YOUTUBE_HOME);
-        return;
-    }
-
     mainWindow = new BrowserWindow({
         width: 1200,
         height: 800,
-        show: mainShow,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -711,7 +658,7 @@ async function createWindow() {
         overrideBrowserWindowOptions: {
             width: 1280,
             height: 720,
-            show: youtubeShow,
+            show: true,
             webPreferences: {
                 nodeIntegration: false,
                 contextIsolation: true,
@@ -723,7 +670,7 @@ async function createWindow() {
 
     app.on('browser-window-created', (_event, win) => {
         if (win !== mainWindow) {
-            youtubeWindow = win;
+            youtubeDirectWindow = win;
             registerSecondaryWindow(win);
         }
     });
@@ -753,14 +700,11 @@ app.on('window-all-closed', () => {
 });
 
 app.whenReady().then(async () => {
+    installCspBypassForPlatform();
     updateMenu();
     await loadProxyConfig();
     await loadWaitDelay();
     await createWindow();
     startInactivityWatcher();
-    log(
-        'info',
-        `Mode ${mode} (${MANUAL_MODE ? 'MANUEL' : 'AUTO'}) → ${TARGET_URL} ` +
-        `[mainShow=${mainShow}, secShow=${youtubeShow}, onlySec=${onlyYoutubeMode}]`
-    );
+    log('info', `Console active (sans overlay) → ${TARGET_URL} (délai post-visionnage: ${waitDelayAfterWatch}s)`);
 });

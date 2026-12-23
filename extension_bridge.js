@@ -1,615 +1,552 @@
-const { app, BrowserWindow, session, Menu, ipcMain } = require('electron');
-const path = require('path');
-const fs = require('fs');
-const fsPromises = require('fs').promises;
+(function () {
+  if (window.__igElectronBridgeInstalled) return;
+  window.__igElectronBridgeInstalled = true;
 
-// ------------------------------------------------------------------
-// PROTECTION GLOBALE
-// ------------------------------------------------------------------
-process.on('uncaughtException', (err) => {
-    const msg = String(err?.message || err || '');
-    if (msg.includes('Object has been destroyed')) return;
-    console.error(`[ERROR] uncaughtException: ${err?.stack || msg}`);
-});
+  const SELECTEUR_START = 'button.btn-p[data-go="start"]';
+  const SELECTEUR_OPEN = 'a[data-go="do-open"]';
+  const SELECTEUR_APICHECK = 'button.btn-p[data-go="apicheck"]';
+  const SELECTEUR_NEXT = 'button.btn-p[data-go="next"]';
+  const SELECTEUR_NOTE = 'div.note';
 
-process.on('unhandledRejection', (reason) => {
-    console.error(`[ERROR] unhandledRejection: ${reason?.stack || reason}`);
-});
+  const STORAGE_WAIT_VERIFY_KEY = 'ig_wait_verify_v1';
+  const STORAGE_NOTE_RELOAD_KEY = 'ig_note_reload_at_v1';
+  const STORAGE_TARGET_RELOAD_KEY = 'ig_target_reload_at_v1';
+  const STORAGE_OVERLAY_MIN_KEY = 'ig_overlay_min_v1';
+  const OVERLAY_HOST_ID = 'ig-auto-overlay-host';
 
-let captchaSolver = null;
-try { captchaSolver = require('./captcha_solver.js'); } catch {}
+  const DELAI_MIN_MS = 500;
+  const DELAI_NEXT_MS = 500;
+  const DELAI_RESCAN_MS = 500;
+  const DELAI_IG_ACTION_MS = 1000;
+  const DELAI_APICHECK_MS = 5000;
+  const DELAI_RELOAD_COOLDOWN_MS = 8000;
+  const DELAI_VERIFICATION_APRES_START_MS = 750;
 
-// ------------------------------------------------------------------
-// MODES (1..5 + APP_MODE + --manual)
-// ------------------------------------------------------------------
-const MANUAL_MODE = process.argv.includes('--manual') || process.env.MANUAL_MODE === '1';
-const envMode = ['1', '2', '3', '4', '5'].includes(process.env.APP_MODE) ? process.env.APP_MODE : null;
-const modeArg = envMode || process.argv.find(a => ['1', '2', '3', '4', '5'].includes(a)) || '1';
-const mode = parseInt(modeArg, 10);
+  const liensDejaOuverts = new Set();
 
-let mainShow = true;
-let youtubeShow = true;
-let onlyYoutubeMode = false;
+  let enabled = true;
+  let dernierClic = 0;
+  let dernierClicNext = 0;
+  let clicEnCours = false;
+  let reloadEnCours = false;
+  let igActionClicked = false;
+  let igActionEnAttente = false;
+  let apicheckClickedAt = 0;
+  let attenteVerification = false;
+  let rescanTimer = null;
+  let pauseAbonnementsJusqua = 0;
+  let verificationCommentairesApresStart = false;
 
-if (mode === 1) { mainShow = true; youtubeShow = true; }
-else if (mode === 2) { mainShow = false; youtubeShow = false; }
-else if (mode === 3) { mainShow = false; youtubeShow = true; }
-else if (mode === 4) { mainShow = true; youtubeShow = false; }
-else if (mode === 5) { onlyYoutubeMode = true; mainShow = false; youtubeShow = true; }
+  let overlayState = {
+    enabled: true,
+    clicks: 0,
+    lastText: '—',
+    logs: [],
+    minimized: false
+  };
+  let overlayRefs = null;
 
-const PLATFORM_HOST = 'pr.social';
-const INSTAGRAM_HOST = 'instagram.com';
-const TARGET_URL = 'https://pr.social/tasks';
-const YOUTUBE_HOME = 'https://www.youtube.com/';
-const FOLLOW_RETURN_MS = 1000;
-const FOLLOW_CLOSE_MS = 10000;
-const MAX_TIME_IN_YOUTUBE = 180000;
+  const bridge = window.igBridge || null;
 
-// ------------------------------------------------------------------
-// SWITCHES ANTI-DÉTECTION / WEBRTC / AUTOPLAY
-// ------------------------------------------------------------------
-app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
-app.commandLine.appendSwitch('enable-features', 'PermuteTLSExtensions');
-app.commandLine.appendSwitch('disable-webrtc-hw-decoding');
-app.commandLine.appendSwitch('disable-webrtc-hw-encoding');
-app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
-app.commandLine.appendSwitch('webrtc-ip-handling-policy', 'disable_non_proxied_udp');
-app.commandLine.appendSwitch('disable-webrtc-encryption');
-app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+  function heureCourante() {
+    return new Date().toLocaleTimeString('fr-FR', { hour12: false });
+  }
 
-if (Math.random() > 0.5) {
-    app.commandLine.appendSwitch('cipher-suite-blacklist', [
-        'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
-        'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256'
-    ].join(','));
-}
+  function echapHtml(str = '') {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
 
-// ------------------------------------------------------------------
-// ÉTAT GLOBAL
-// ------------------------------------------------------------------
-let mainWindow = null;
-let youtubeWindow = null;
-let youtubeDirectWindow = null;
-let youtubeForceCloseTimeout = null;
-let currentProxy = null;
-let aProxies = [];
-let bProxies = [];
-let currentProxyIndex = 0;
-let savedMainConfig = null;
-let savedYouTubeConfig = null;
-let currentGeoInfo = null;
-let waitDelayAfterWatch = 10;
-let freezeReloadInProgress = false;
-let lastLogTimestamp = Date.now();
-let inactivityWatcherInterval = null;
-let automationEnabled = !MANUAL_MODE;
+  function lireAttenteVerification() {
+    try {
+      return sessionStorage.getItem(STORAGE_WAIT_VERIFY_KEY) === '1';
+    } catch {
+      return attenteVerification;
+    }
+  }
 
-const secondaryWindowsByWcId = new Map();
-const igTabTimers = new Map();
+  function ecrireAttenteVerification(val) {
+    attenteVerification = Boolean(val);
+    try {
+      if (attenteVerification) sessionStorage.setItem(STORAGE_WAIT_VERIFY_KEY, '1');
+      else sessionStorage.removeItem(STORAGE_WAIT_VERIFY_KEY);
+    } catch {}
+  }
 
-const currentFolderName = path.basename(__dirname);
-const instanceName = (!currentFolderName || currentFolderName === 'ELECTRON' || currentFolderName === 'aviso-automation')
-    ? 'default-profile'
-    : currentFolderName;
+  function lireOverlayMinimise() {
+    try {
+      return sessionStorage.getItem(STORAGE_OVERLAY_MIN_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
 
-const customUserData = path.join(app.getPath('userData'), `prsocial-${instanceName}`);
-app.setPath('userData', customUserData);
-app.commandLine.appendSwitch('profile-instance', instanceName);
+  function ecrireOverlayMinimise(val) {
+    overlayState.minimized = Boolean(val);
+    try {
+      if (overlayState.minimized) sessionStorage.setItem(STORAGE_OVERLAY_MIN_KEY, '1');
+      else sessionStorage.removeItem(STORAGE_OVERLAY_MIN_KEY);
+    } catch {}
+  }
 
-const PRELOAD_PATH = fs.existsSync(path.join(__dirname, 'preload_2.js'))
-    ? path.join(__dirname, 'preload_2.js')
-    : path.join(__dirname, 'preload.js');
-const RUNNER_SCRIPT_PATH = path.join(__dirname, 'extension_bridge.js');
-const COOKIES_PATH = path.join(__dirname, 'cookie-prsocial.json');
-const IG_COOKIES_PATH = path.join(__dirname, 'cookie-instagram.json');
-const CONFIG_YT_PATH = path.join(__dirname, 'window-youtube.json');
-const CONFIG_MAIN_PATH = path.join(__dirname, 'window-main.json');
-const PROXY_PATH = path.join(__dirname, 'proxy.txt');
-const DELAY_PATH = path.join(__dirname, 'time.txt');
-const GEO_CACHE_PATH = path.join(__dirname, 'geo-cache.json');
+  function estVisible(el) {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.display !== 'none';
+  }
 
-const COUNTRY_LANGUAGES = {
-    AU: ['en-AU', 'en'], US: ['en-US', 'en'], GB: ['en-GB', 'en'], CA: ['en-CA', 'en', 'fr-CA'],
-    NZ: ['en-NZ', 'en'], DE: ['de-DE', 'de', 'en'], AT: ['de-AT', 'de', 'en'], CH: ['de-CH', 'fr-CH', 'it-CH', 'en'],
-    FR: ['fr-FR', 'fr', 'en'], BE: ['fr-BE', 'nl-BE', 'en'], NL: ['nl-NL', 'nl', 'en'], ES: ['es-ES', 'es', 'en'],
-    IT: ['it-IT', 'it', 'en'], PT: ['pt-PT', 'pt', 'en'], BR: ['pt-BR', 'pt', 'en'], PL: ['pl-PL', 'pl', 'en'],
-    RU: ['ru-RU', 'ru', 'en'], UA: ['uk-UA', 'uk', 'ru', 'en'], JP: ['ja-JP', 'ja', 'en'], KR: ['ko-KR', 'ko', 'en'],
-    IN: ['en-IN', 'hi-IN', 'en'], SG: ['en-SG', 'en', 'zh-SG'], TR: ['tr-TR', 'tr', 'en']
-};
+  function normaliserTexte(str = '') {
+    return str.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
 
-const COUNTRY_TIMEZONES = {
-    AU: 'Australia/Sydney', US: 'America/New_York', GB: 'Europe/London', CA: 'America/Toronto',
-    NZ: 'Pacific/Auckland', DE: 'Europe/Berlin', AT: 'Europe/Vienna', CH: 'Europe/Zurich',
-    FR: 'Europe/Paris', BE: 'Europe/Brussels', NL: 'Europe/Amsterdam', ES: 'Europe/Madrid',
-    IT: 'Europe/Rome', PT: 'Europe/Lisbon', BR: 'America/Sao_Paulo', PL: 'Europe/Warsaw',
-    RU: 'Europe/Moscow', UA: 'Europe/Kyiv', JP: 'Asia/Tokyo', KR: 'Asia/Seoul',
-    IN: 'Asia/Kolkata', SG: 'Asia/Singapore', TR: 'Europe/Istanbul'
-};
+  function normaliserLabel(str = '') {
+    return str.replace(/[’']/g, "'").trim().toLowerCase();
+  }
 
-// ------------------------------------------------------------------
-// LOG
-// ------------------------------------------------------------------
-function log(type, message) {
-    lastLogTimestamp = Date.now();
-    const time = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const colors = {
-        reset: '\x1b[0m', time: '\x1b[38;2;242;143;12m', green: '\x1b[38;2;22;250;76m',
-        cyan: '\x1b[38;2;22;231;250m', violet: '\x1b[38;2;198;53;242m', orange: '\x1b[38;2;250;208;72m',
-        red: '\x1b[38;2;255;80;80m', blue: '\x1b[38;2;80;140;255m', white: '\x1b[97m', magenta: '\x1b[95m'
+  function creerOverlayFlottant() {
+    if (overlayRefs || !document.documentElement || document.getElementById(OVERLAY_HOST_ID)) return;
+
+    const host = document.createElement('div');
+    host.id = OVERLAY_HOST_ID;
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <style>
+        .panel { position:fixed;right:14px;bottom:14px;width:320px;max-width:calc(100vw - 28px);background:rgba(15,23,42,0.94);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,0.45);font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;pointer-events:auto;backdrop-filter:blur(6px);overflow:hidden; }
+        .panel.min .body, .panel.min .meta { display:none; }
+        .header { display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 10px;background:rgba(30,41,59,0.95);border-bottom:1px solid rgba(148,163,184,0.2);cursor:grab;user-select:none; }
+        .header:active { cursor:grabbing; }
+        .title { display:flex;align-items:center;gap:6px;font-weight:700;font-size:11px;white-space:nowrap; }
+        .dot { width:8px;height:8px;border-radius:50%;background:#22c55e; }
+        .dot.off { background:#ef4444; }
+        .actions { display:flex;gap:4px; }
+        button { all:unset;cursor:pointer;padding:2px 6px;border-radius:5px;background:rgba(51,65,85,0.9);color:#f8fafc;font-size:10px;border:1px solid rgba(148,163,184,0.25); }
+        button:hover { background:rgba(71,85,105,0.95); }
+        .meta { display:flex;justify-content:space-between;padding:5px 10px;font-size:10px;color:#94a3b8;border-bottom:1px solid rgba(148,163,184,0.15);gap:8px; }
+        .meta span { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+        .body { max-height:190px;overflow-y:auto;padding:6px 10px;display:flex;flex-direction:column;gap:4px; }
+        .row { display:flex;gap:6px;font-size:11px;word-break:break-word; }
+        .time { color:#38bdf8;flex:0 0 auto; }
+        .empty { color:#64748b;font-style:italic;font-size:11px; }
+      </style>
+      <div class="panel" id="panel">
+        <div class="header" id="header">
+          <div class="title"><span class="dot" id="dot"></span><span id="statusText">AUTO ACTIF</span></div>
+          <div class="actions">
+            <button type="button" id="btnToggle">Pause</button>
+            <button type="button" id="btnClear">Vider</button>
+            <button type="button" id="btnMin">_</button>
+          </div>
+        </div>
+        <div class="meta"><span id="clicksText">Clics: 0</span><span id="lastText">Dernier: —</span></div>
+        <div class="body" id="logsBody"></div>
+      </div>
+    `;
+
+    (document.body || document.documentElement).appendChild(host);
+
+    const panel = shadow.getElementById('panel');
+    const header = shadow.getElementById('header');
+    const dot = shadow.getElementById('dot');
+    const statusText = shadow.getElementById('statusText');
+    const clicksText = shadow.getElementById('clicksText');
+    const lastText = shadow.getElementById('lastText');
+    const logsBody = shadow.getElementById('logsBody');
+    const btnToggle = shadow.getElementById('btnToggle');
+    const btnClear = shadow.getElementById('btnClear');
+    const btnMin = shadow.getElementById('btnMin');
+
+    overlayState.minimized = lireOverlayMinimise();
+
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    header.addEventListener('mousedown', (e) => {
+      if (e.target.tagName === 'BUTTON') return;
+      dragging = true;
+      const rect = panel.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const maxX = Math.max(0, window.innerWidth - panel.offsetWidth);
+      const maxY = Math.max(0, window.innerHeight - panel.offsetHeight);
+      panel.style.left = `${Math.min(maxX, Math.max(0, e.clientX - offsetX))}px`;
+      panel.style.top = `${Math.min(maxY, Math.max(0, e.clientY - offsetY))}px`;
+    });
+
+    window.addEventListener('mouseup', () => { dragging = false; });
+
+    btnToggle.addEventListener('click', async () => {
+      const next = !enabled;
+      enabled = next;
+      overlayState.enabled = next;
+      rendreOverlay();
+      if (enabled) verifierEtCliquer();
+      else if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null; }
+      if (bridge?.setState) await bridge.setState({ enabled: next });
+    });
+
+    btnClear.addEventListener('click', async () => {
+      overlayState.logs = [];
+      overlayState.clicks = 0;
+      overlayState.lastText = '—';
+      rendreOverlay();
+      if (bridge?.setState) await bridge.setState({ clicks: 0, lastText: '—', logs: [] });
+    });
+
+    btnMin.addEventListener('click', () => {
+      ecrireOverlayMinimise(!overlayState.minimized);
+      rendreOverlay();
+    });
+
+    overlayRefs = { panel, dot, statusText, clicksText, lastText, logsBody, btnToggle, btnMin };
+    rendreOverlay();
+  }
+
+  function rendreOverlay() {
+    if (!overlayRefs) creerOverlayFlottant();
+    if (!overlayRefs) return;
+
+    const { panel, dot, statusText, clicksText, lastText, logsBody, btnToggle, btnMin } = overlayRefs;
+    panel.classList.toggle('min', Boolean(overlayState.minimized));
+    btnMin.textContent = overlayState.minimized ? '+' : '_';
+    dot.classList.toggle('off', !overlayState.enabled);
+    statusText.textContent = overlayState.enabled ? 'AUTO ACTIF' : 'EN PAUSE';
+    btnToggle.textContent = overlayState.enabled ? 'Pause' : 'Reprendre';
+    clicksText.textContent = `Clics: ${overlayState.clicks || 0}`;
+    lastText.textContent = `Dernier: ${overlayState.lastText || '—'}`;
+
+    const items = [...(overlayState.logs || [])].reverse().slice(0, 25);
+    if (!items.length) {
+      logsBody.innerHTML = `<div class="empty">Aucun log pour l'instant</div>`;
+      return;
+    }
+    logsBody.innerHTML = items
+      .map(entry => `<div class="row"><span class="time">${echapHtml(entry.time || '')}</span><span class="msg">${echapHtml(entry.msg || '')}</span></div>`)
+      .join('');
+    logsBody.scrollTop = 0;
+  }
+
+  async function ajouterLog(msg, extra = {}) {
+    const entry = { time: heureCourante(), msg };
+    const nextClicks = extra.incClick ? (overlayState.clicks || 0) + 1 : (overlayState.clicks || 0);
+    const nextLastText = extra.lastText ?? overlayState.lastText;
+    overlayState = {
+      ...overlayState,
+      clicks: nextClicks,
+      lastText: nextLastText,
+      logs: [...(overlayState.logs || []), entry].slice(-40)
     };
-    const map = {
-        info: colors.cyan, success: colors.green, task: colors.green, warning: colors.orange,
-        error: colors.red, captcha: colors.red, config: colors.white, proxy: colors.blue,
-        cookie: colors.violet, youtube: colors.violet, ig: colors.magenta
+    rendreOverlay();
+
+    if (bridge?.appendLog) {
+      try {
+        const updated = await bridge.appendLog({
+          entry,
+          incClick: Boolean(extra.incClick),
+          lastText: extra.lastText ?? null
+        });
+        if (updated) {
+          overlayState = { ...overlayState, ...updated };
+          enabled = Boolean(overlayState.enabled);
+          rendreOverlay();
+        }
+      } catch {}
+    }
+  }
+
+  function planifierRedetection(delai = DELAI_RESCAN_MS) {
+    if (!enabled || reloadEnCours) return;
+    if (rescanTimer) clearTimeout(rescanTimer);
+    rescanTimer = setTimeout(() => {
+      rescanTimer = null;
+      verifierEtCliquer();
+    }, delai);
+  }
+
+  function simulerClicSouris(el) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const clientX = rect.left + rect.width / 2 + (Math.random() - 0.5) * Math.min(10, rect.width * 0.3);
+    const clientY = rect.top + rect.height / 2 + (Math.random() - 0.5) * Math.min(6, rect.height * 0.3);
+    const opts = {
+      bubbles: true, cancelable: true, view: window,
+      clientX, clientY, screenX: window.screenX + clientX, screenY: window.screenY + clientY,
+      button: 0, buttons: 1
     };
-    const t = (type || 'info').toLowerCase();
-    const c = map[t] || colors.cyan;
-    console.log(`${colors.time}${time}${colors.reset} ${c}[${t.toUpperCase()}]${colors.reset} ${c}${message}${colors.reset}`);
-}
 
-function attachConsoleForwarding(win) {
-    if (!win || win.isDestroyed() || win.__consoleForwarded) return;
-    win.__consoleForwarded = true;
-    const winId = win.id;
-    const wc = win.webContents;
-    const onConsole = (_e, level, message, line, sourceId) => {
-        if (win.isDestroyed() || wc.isDestroyed()) return;
-        const url = wc.getURL() || '';
-        if (!url.includes(PLATFORM_HOST) && !url.includes(INSTAGRAM_HOST)) return;
-        const clean = String(message || '').trim();
-        if (!clean || clean.includes('selfxss') || clean.includes('%cStop')) return;
-        const tag = url.includes(INSTAGRAM_HOST) ? 'ig' : 'task';
-        if (level >= 2) log('error', `[win#${winId}] ${clean} (${sourceId || 'page'}:${line})`);
-        else log(tag, `[win#${winId}] ${clean}`);
-    };
-    wc.on('console-message', onConsole);
-    win.once('closed', () => {
-        try { if (!wc.isDestroyed()) wc.removeListener('console-message', onConsole); } catch {}
+    el.dispatchEvent(new PointerEvent('pointerover', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mouseover', opts));
+    el.dispatchEvent(new MouseEvent('mousemove', opts));
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+    el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
+  }
+
+  function lancerClicDiffere(el, onDone, rescanDelay = DELAI_RESCAN_MS) {
+    clicEnCours = true;
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    requestAnimationFrame(() => {
+      try {
+        simulerClicSouris(el);
+        if (onDone) onDone();
+      } finally {
+        setTimeout(() => {
+          clicEnCours = false;
+          planifierRedetection(rescanDelay);
+        }, 150);
+      }
     });
-}
+  }
 
-// ------------------------------------------------------------------
-// INJECTION RUNNER SANS OVERLAY + IPC
-// ------------------------------------------------------------------
-async function injectRunner(win) {
-    if (!win || win.isDestroyed() || !fs.existsSync(RUNNER_SCRIPT_PATH)) return;
-    const url = win.webContents.getURL() || '';
-    if (!url.includes(PLATFORM_HOST) && !url.includes(INSTAGRAM_HOST)) return;
+  function verifierNoteDejaPrise() {
+    if (reloadEnCours) return false;
+    const note = [...document.querySelectorAll(SELECTEUR_NOTE)]
+      .find(n => estVisible(n) && normaliserTexte(n.textContent || '').includes('vous avez déjà pris cette tâche'));
+    if (!note) return false;
+
+    const now = Date.now();
+    let lastReload = 0;
+    try { lastReload = Number(sessionStorage.getItem(STORAGE_NOTE_RELOAD_KEY) || '0'); } catch {}
+    if (now - lastReload < DELAI_RELOAD_COOLDOWN_MS) return true;
+
+    reloadEnCours = true;
+    if (rescanTimer) clearTimeout(rescanTimer);
+    try { sessionStorage.setItem(STORAGE_NOTE_RELOAD_KEY, String(now)); } catch {}
+    ecrireAttenteVerification(false);
+    liensDejaOuverts.clear();
+
+    ajouterLog('Note détectée ("déjà prise") — rafraîchissement...', { lastText: 'Reload (tâche déjà prise)' })
+      .finally(() => setTimeout(() => location.reload(), 250));
+    return true;
+  }
+
+  function tachesDisponiblesUniquementCommentaires() {
+    if (!location.hostname.endsWith('pr.social')) return false;
+    const donnees = document.querySelector('#cab-data');
+    if (!donnees?.textContent) return null;
     try {
-        let code = await fsPromises.readFile(RUNNER_SCRIPT_PATH, 'utf8');
-        code = `window.__IG_DISABLE_OVERLAY__ = true;\nwindow.__IG_AUTO_ENABLED__ = ${automationEnabled ? 'true' : 'false'};\n${code}`;
-        await win.webContents.executeJavaScript(code);
-    } catch (err) {
-        log('error', `Injection runner échouée : ${err.message}`);
+      const rows = JSON.parse(donnees.textContent)?.page?.list?.rows;
+      if (!Array.isArray(rows)) return null;
+      const visibles = [...document.querySelectorAll('button.trow[data-row]')]
+        .filter(b => estVisible(b) && b.getClientRects().length > 0);
+      if (!visibles.length) return null;
+      const byId = new Map(rows.map(r => [String(r?.id), r]));
+      const dispo = visibles.map(b => byId.get(String(b.getAttribute('data-row'))));
+      if (dispo.some(r => !r)) return null;
+      return dispo.every(r => Number(r?.left) > 0 && r?.platform === 'instagram' && r?.action === 'comment_custom');
+    } catch {
+      return null;
     }
-}
+  }
 
-ipcMain.on('ig:renderer-log', (event, payload = {}) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    const id = win && !win.isDestroyed() ? win.id : 0;
-    const msg = String(payload.message || '').trim();
-    if (msg) log(payload.level || 'info', `[win#${id}] ${msg}`);
-});
-
-function clearIgTimers(winId) {
-    const t = igTabTimers.get(winId);
-    if (!t) return;
-    clearTimeout(t.returnTimer);
-    clearTimeout(t.closeTimer);
-    clearTimeout(t.fallbackTimer);
-    igTabTimers.delete(winId);
-}
-
-function resolveTargetSecondaryWindow(event) {
-    const wc = event.sender;
-    if (wc && secondaryWindowsByWcId.has(wc.id)) {
-        const w = secondaryWindowsByWcId.get(wc.id);
-        if (w && !w.isDestroyed() && w !== mainWindow) return w;
+  function verifierCommentairesUniquement() {
+    const onlyComments = tachesDisponiblesUniquementCommentaires();
+    if (onlyComments === null) {
+      try { return sessionStorage.getItem(STORAGE_TARGET_RELOAD_KEY) === '1'; } catch { return false; }
     }
-    const win = BrowserWindow.fromWebContents(wc) || (wc?.hostWebContents ? BrowserWindow.fromWebContents(wc.hostWebContents) : null);
-    return (win && !win.isDestroyed() && win !== mainWindow) ? win : null;
-}
-
-ipcMain.on('ig:follow-clicked', (event, payload = {}) => {
-    const igWin = resolveTargetSecondaryWindow(event);
-    if (!igWin) return;
-    const winId = igWin.id;
-    const wcId = event.sender.id;
-    clearIgTimers(winId);
-    log('ig', `Action "${payload?.label || 'action'}" sur #${winId}`);
-
-    const returnTimer = setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainShow) {
-            mainWindow.show();
-            mainWindow.focus();
-        }
-    }, FOLLOW_RETURN_MS);
-
-    const closeTimer = setTimeout(() => {
-        const target = !igWin.isDestroyed() ? igWin : BrowserWindow.fromId(winId);
-        if (!target || target.isDestroyed()) return clearIgTimers(winId);
-        try { target.removeAllListeners('close'); target.close(); } catch {}
-        const fallbackTimer = setTimeout(() => {
-            clearIgTimers(winId);
-            if (!target.isDestroyed()) target.destroy();
-        }, 600);
-        const cur = igTabTimers.get(winId);
-        if (cur) cur.fallbackTimer = fallbackTimer;
-    }, FOLLOW_CLOSE_MS);
-
-    igTabTimers.set(winId, { returnTimer, closeTimer, fallbackTimer: null });
-    igWin.once('closed', () => {
-        clearIgTimers(winId);
-        secondaryWindowsByWcId.delete(wcId);
-    });
-});
-
-// ------------------------------------------------------------------
-// COOKIES
-// ------------------------------------------------------------------
-async function loadCookiesFromFile(filePath, label) {
+    if (!onlyComments) {
+      try { sessionStorage.removeItem(STORAGE_TARGET_RELOAD_KEY); } catch {}
+      return false;
+    }
+    if (reloadEnCours) return true;
     try {
-        if (!fs.existsSync(filePath)) return;
-        const cookies = JSON.parse(await fsPromises.readFile(filePath, 'utf8'));
-        let loaded = 0;
-        for (const c of cookies) {
-            try {
-                const domain = c.domain || '';
-                const clean = domain.replace(/^\./, '');
-                if (!clean) continue;
-                const base = {
-                    name: c.name, value: c.value, domain, path: c.path || '/',
-                    httpOnly: Boolean(c.httpOnly), sameSite: c.sameSite || 'unspecified'
-                };
-                if (c.expirationDate) base.expirationDate = c.expirationDate;
-                else if (c.expires) base.expirationDate = c.expires;
-                const secure = Boolean(c.secure);
-                try {
-                    await session.defaultSession.cookies.set({ ...base, url: `${secure ? 'https' : 'http'}://${clean}${base.path}`, secure });
-                    loaded++;
-                } catch {
-                    await session.defaultSession.cookies.set({ ...base, url: `${secure ? 'http' : 'https'}://${clean}${base.path}`, secure: !secure });
-                    loaded++;
-                }
-            } catch {}
+      if (sessionStorage.getItem(STORAGE_TARGET_RELOAD_KEY) === '1') return true;
+      sessionStorage.setItem(STORAGE_TARGET_RELOAD_KEY, '1');
+    } catch { return true; }
+
+    reloadEnCours = true;
+    if (rescanTimer) clearTimeout(rescanTimer);
+    ecrireAttenteVerification(false);
+    liensDejaOuverts.clear();
+    ajouterLog('Seules des tâches de commentaire sont disponibles — rafraîchissement', {
+      lastText: 'Reload (tâches commentaires uniquement)'
+    });
+    location.reload();
+    return true;
+  }
+
+  function verifierPauseAbonnements() {
+    if (!location.hostname.endsWith('pr.social')) return false;
+    for (const ind of document.querySelectorAll('.pz-r')) {
+      if (!estVisible(ind)) continue;
+      if (!normaliserTexte(ind.textContent || '').includes('limite horaire atteinte')) continue;
+      const until = Number(ind.querySelector('[data-until]')?.getAttribute('data-until') || '0');
+      if (!until || until <= Date.now()) continue;
+      if (pauseAbonnementsJusqua !== until) {
+        pauseAbonnementsJusqua = until;
+        if (rescanTimer) clearTimeout(rescanTimer);
+        rescanTimer = setTimeout(() => {
+          rescanTimer = null;
+          pauseAbonnementsJusqua = 0;
+          verifierEtCliquer();
+        }, Math.max(1000, until - Date.now() + 250));
+        ajouterLog('Pause abonnements détectée — reprise auto', { lastText: 'Pause abonnements' });
+      }
+      return true;
+    }
+    pauseAbonnementsJusqua = 0;
+    return false;
+  }
+
+  function trouverActionInstagram() {
+    for (const svg of document.querySelectorAll('svg[role="img"]')) {
+      const label = normaliserLabel(svg.getAttribute('aria-label') || svg.querySelector('title')?.textContent || '');
+      if (label === "j'aime" || label === 'like') {
+        const btn = svg.closest('button') || svg.closest('[role="button"]') || svg;
+        if (estVisible(btn)) return { el: btn, label: 'J’aime' };
+      }
+    }
+    for (const el of document.querySelectorAll('div._ap3a._aaco._aacw._aad6._aade[dir="auto"]')) {
+      if ((el.textContent || '').trim() === 'Suivre' && estVisible(el)) {
+        return { el: el.closest('button') || el.closest('[role="button"]') || el, label: 'Suivre' };
+      }
+    }
+    return null;
+  }
+
+  function verifierInstagramAction() {
+    if (!enabled || igActionClicked || igActionEnAttente || clicEnCours) return;
+    if (!location.hostname.includes('instagram.com')) return;
+    const action = trouverActionInstagram();
+    if (!action) return;
+
+    igActionEnAttente = true;
+    action.el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    setTimeout(() => {
+      igActionEnAttente = false;
+      if (!enabled || igActionClicked || clicEnCours) return;
+      const current = trouverActionInstagram();
+      if (!current) return;
+
+      igActionClicked = true;
+      lancerClicDiffere(current.el, () => {
+        ajouterLog(`Clic Instagram : "${current.label}" (retour 1s, fermeture 10s)`, {
+          incClick: true,
+          lastText: current.label
+        });
+        bridge?.notifyFollowClicked?.({ label: current.label });
+      });
+    }, DELAI_IG_ACTION_MS);
+  }
+
+  function verifierEtCliquer() {
+    if (!enabled || clicEnCours || reloadEnCours || verificationCommentairesApresStart) return;
+    if (location.hostname.includes('instagram.com')) {
+      verifierInstagramAction();
+      return;
+    }
+    if (verifierPauseAbonnements() || verifierNoteDejaPrise()) return;
+
+    const now = Date.now();
+    const waitVerify = lireAttenteVerification();
+
+    const btnNext = document.querySelector(SELECTEUR_NEXT);
+    if (!waitVerify && btnNext && !btnNext.disabled && estVisible(btnNext) && now - dernierClicNext >= DELAI_NEXT_MS) {
+      dernierClicNext = now;
+      dernierClic = now;
+      liensDejaOuverts.clear();
+      const texte = (btnNext.textContent || '').trim();
+      lancerClicDiffere(btnNext, () => ajouterLog(`Clic Next : ${texte || 'Tâche suivante'}`, {
+        incClick: true, lastText: texte || 'Tâche suivante'
+      }));
+      return;
+    }
+
+    const btnApiCheck = document.querySelector(SELECTEUR_APICHECK);
+    if (btnApiCheck && !btnApiCheck.disabled && estVisible(btnApiCheck) && now - apicheckClickedAt >= DELAI_APICHECK_MS) {
+      dernierClic = now;
+      apicheckClickedAt = now;
+      ecrireAttenteVerification(false);
+      const texte = (btnApiCheck.textContent || '').trim();
+      lancerClicDiffere(btnApiCheck, () => ajouterLog(`Clic ApiCheck : ${texte || 'Vérifier'}`, {
+        incClick: true, lastText: texte || 'Vérifier'
+      }));
+      return;
+    }
+
+    if (waitVerify) { planifierRedetection(DELAI_RESCAN_MS); return; }
+    if (now - dernierClic < DELAI_MIN_MS) { planifierRedetection(DELAI_RESCAN_MS); return; }
+
+    const btnStart = document.querySelector(SELECTEUR_START);
+    if (btnStart && !btnStart.disabled && estVisible(btnStart)) {
+      dernierClic = now;
+      const texte = (btnStart.textContent || '').trim();
+      verificationCommentairesApresStart = true;
+      lancerClicDiffere(btnStart, () => {
+        ajouterLog(`Clic Start : ${texte || 'bouton'}`, { incClick: true, lastText: texte || '—' });
+        setTimeout(() => {
+          verificationCommentairesApresStart = false;
+          if (!enabled || reloadEnCours) return;
+          if (verifierCommentairesUniquement()) return;
+          verifierEtCliquer();
+        }, DELAI_VERIFICATION_APRES_START_MS);
+      });
+      return;
+    }
+
+    const linkOpen = document.querySelector(SELECTEUR_OPEN);
+    if (linkOpen && estVisible(linkOpen)) {
+      const href = linkOpen.getAttribute('href') || '';
+      if (!href || liensDejaOuverts.has(href)) { planifierRedetection(DELAI_RESCAN_MS); return; }
+      liensDejaOuverts.add(href);
+      dernierClic = now;
+      ecrireAttenteVerification(true);
+      lancerClicDiffere(linkOpen, () => ajouterLog(`Clic Open : ${href}`, { incClick: true, lastText: href }));
+      return;
+    }
+
+    planifierRedetection(DELAI_RESCAN_MS);
+  }
+
+  creerOverlayFlottant();
+
+  (async () => {
+    if (bridge?.getState) {
+      try {
+        const state = await bridge.getState();
+        if (state) {
+          enabled = Boolean(state.enabled);
+          overlayState = { ...overlayState, ...state, minimized: lireOverlayMinimise() };
+          rendreOverlay();
         }
-        log('cookie', `${loaded}/${cookies.length} cookies ${label} chargés`);
-    } catch (err) {
-        log('error', `Cookies ${label} : ${err.message}`);
+      } catch {}
     }
-}
-
-async function saveCookiesForHost(host, filePath) {
-    try {
-        const all = await session.defaultSession.cookies.get({});
-        const filtered = all.filter(c => (c.domain || '').includes(host));
-        if (!filtered.length) return;
-        await fsPromises.writeFile(filePath, JSON.stringify(filtered, null, 2), 'utf8');
-        log('cookie', `Cookies ${host} sauvegardés (${filtered.length})`);
-    } catch {}
-}
-
-// ------------------------------------------------------------------
-// PROXY & GÉO (inspiré de main_2.js)
-// ------------------------------------------------------------------
-function extractCountryHintFromUsername(username) {
-    const m = (username || '').match(/(?:^|[-_])country[-_]([a-z]{2})(?:[-_]|$)/i);
-    return m?.[1] ? m[1].toUpperCase() : null;
-}
-
-function setRendererArgSwitch(flag, value) {
-    if (!value) return;
-    const prefix = `--${flag}=`;
-    for (let i = process.argv.length - 1; i >= 0; i--) {
-        if (typeof process.argv[i] === 'string' && process.argv[i].startsWith(prefix)) process.argv.splice(i, 1);
-    }
-    process.argv.push(`${prefix}${value}`);
-    app.commandLine.appendSwitch(flag, value);
-}
-
-function parseProxyLine(rawLine) {
-    if (!rawLine) return null;
-    let line = rawLine.trim();
-    if (!line || line.startsWith('#') || line.startsWith('//')) return null;
-    let type = 'A';
-    if (/^B-\s*/i.test(line)) { type = 'B'; line = line.replace(/^B-\s*/i, '').trim(); }
-    else if (/^A-\s*/i.test(line)) { type = 'A'; line = line.replace(/^A-\s*/i, '').trim(); }
-
-    let scheme = 'http';
-    let body = line;
-    const sm = body.match(/^(https?|socks5h?|socks4):\/\//i);
-    if (sm) { scheme = sm[1].toLowerCase(); body = body.slice(sm[0].length).trim(); }
-
-    let host = '', port = NaN, username = '', password = '';
-    if (body.includes('@')) {
-        const at = body.lastIndexOf('@');
-        const auth = body.slice(0, at);
-        const hp = body.slice(at + 1);
-        const cAuth = auth.indexOf(':');
-        username = cAuth !== -1 ? auth.slice(0, cAuth).trim() : auth.trim();
-        password = cAuth !== -1 ? auth.slice(cAuth + 1).trim() : '';
-        const cHost = hp.lastIndexOf(':');
-        if (cHost !== -1) { host = hp.slice(0, cHost).trim(); port = parseInt(hp.slice(cHost + 1).trim(), 10); }
-    } else {
-        const parts = body.split(':');
-        if (parts.length >= 4) { host = parts[0].trim(); port = parseInt(parts[1].trim(), 10); username = parts[2].trim(); password = parts.slice(3).join(':').trim(); }
-        else if (parts.length === 2) { host = parts[0].trim(); port = parseInt(parts[1].trim(), 10); }
-    }
-    host = host.replace(/^\[|\]$/g, '');
-    if (!host || isNaN(port) || port < 1 || port > 65535) return null;
-    return { host, port, username, password, scheme, countryHint: extractCountryHintFromUsername(username), type };
-}
-
-async function resolveProxyGeo(proxyObj) {
-    if (!proxyObj) return null;
-    const key = `${proxyObj.host}:${proxyObj.port}:${proxyObj.username || ''}`;
-    try {
-        if (fs.existsSync(GEO_CACHE_PATH)) {
-            const cache = JSON.parse(fs.readFileSync(GEO_CACHE_PATH, 'utf8'));
-            if (cache?.[key] && (Date.now() - cache[key].savedAt) < 12 * 3600 * 1000) {
-                currentGeoInfo = cache[key];
-                setRendererArgSwitch('geo-country', currentGeoInfo.country);
-                setRendererArgSwitch('geo-timezone', currentGeoInfo.timezone);
-                setRendererArgSwitch('geo-languages', currentGeoInfo.languages.join(','));
-                return currentGeoInfo;
-            }
-        }
-    } catch {}
-
-    let geoWin = null;
-    try {
-        geoWin = new BrowserWindow({ show: false, width: 300, height: 200, webPreferences: { nodeIntegration: false, contextIsolation: true } });
-        await geoWin.loadURL('https://ipwho.is/', { timeout: 12000 });
-        const data = JSON.parse(await geoWin.webContents.executeJavaScript('document.body.innerText'));
-        if (data?.country_code && data?.timezone?.id) {
-            const country = String(data.country_code).toUpperCase();
-            const timezone = String(data.timezone.id);
-            const languages = COUNTRY_LANGUAGES[country] || [`en-${country}`, 'en'];
-            currentGeoInfo = { country, timezone, languages, savedAt: Date.now() };
-            setRendererArgSwitch('geo-country', country);
-            setRendererArgSwitch('geo-timezone', timezone);
-            setRendererArgSwitch('geo-languages', languages.join(','));
-            let cache = {};
-            try { cache = JSON.parse(fs.readFileSync(GEO_CACHE_PATH, 'utf8')) || {}; } catch {}
-            cache[key] = currentGeoInfo;
-            fs.writeFileSync(GEO_CACHE_PATH, JSON.stringify(cache, null, 2));
-            return currentGeoInfo;
-        }
-    } catch {} finally {
-        if (geoWin && !geoWin.isDestroyed()) geoWin.close();
-    }
-
-    if (proxyObj.countryHint && COUNTRY_TIMEZONES[proxyObj.countryHint]) {
-        const country = proxyObj.countryHint;
-        const timezone = COUNTRY_TIMEZONES[country];
-        const languages = COUNTRY_LANGUAGES[country] || [`en-${country}`, 'en'];
-        currentGeoInfo = { country, timezone, languages, savedAt: Date.now() };
-        setRendererArgSwitch('geo-country', country);
-        setRendererArgSwitch('geo-timezone', timezone);
-        setRendererArgSwitch('geo-languages', languages.join(','));
-    }
-    return currentGeoInfo;
-}
-
-async function applyProxy(index) {
-    if (!aProxies.length) return;
-    currentProxyIndex = index % aProxies.length;
-    currentProxy = aProxies[currentProxyIndex];
-    const prefix = currentProxy.scheme && currentProxy.scheme !== 'http' ? `${currentProxy.scheme}://` : 'http://';
-    await session.defaultSession.setProxy({ proxyRules: `${prefix}${currentProxy.host}:${currentProxy.port}`, proxyBypassRules: 'localhost' });
-    await resolveProxyGeo(currentProxy);
-    updateMenu();
-    log('proxy', `Proxy A- : ${currentProxy.host}:${currentProxy.port}`);
-}
-
-async function rotateProxy(reloadPage = true) {
-    if (aProxies.length <= 1) return;
-    await applyProxy((currentProxyIndex + 1) % aProxies.length);
-    if (reloadPage && mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
-}
-
-async function loadProxyConfig() {
-    aProxies = []; bProxies = [];
-    if (!fs.existsSync(PROXY_PATH)) {
-        await session.defaultSession.setProxy({ proxyRules: 'direct://' });
-        return;
-    }
-    for (const line of (await fsPromises.readFile(PROXY_PATH, 'utf8')).split(/\r?\n/)) {
-        const p = parseProxyLine(line);
-        if (!p) continue;
-        if (p.type === 'B') bProxies.push(p);
-        else aProxies.push(p);
-    }
-    if (aProxies.length) await applyProxy(0);
-    else await session.defaultSession.setProxy({ proxyRules: 'direct://' });
-}
-
-// ------------------------------------------------------------------
-// CONFIG & MENU
-// ------------------------------------------------------------------
-async function loadWindowConfig() {
-    try {
-        if (fs.existsSync(CONFIG_YT_PATH)) savedYouTubeConfig = JSON.parse(await fsPromises.readFile(CONFIG_YT_PATH, 'utf8'));
-        if (fs.existsSync(CONFIG_MAIN_PATH)) savedMainConfig = JSON.parse(await fsPromises.readFile(CONFIG_MAIN_PATH, 'utf8'));
-    } catch {}
-}
-
-async function loadWaitDelay() {
-    try {
-        if (!fs.existsSync(DELAY_PATH)) return;
-        const n = parseInt((await fsPromises.readFile(DELAY_PATH, 'utf8')).trim(), 10);
-        if (!isNaN(n) && n >= 0) waitDelayAfterWatch = n;
-    } catch {}
-}
-
-function attachContextMenu(win) {
-    if (!win || win.isDestroyed() || win.__ctxAttached) return;
-    win.__ctxAttached = true;
-    win.webContents.on('context-menu', (_e, params) => {
-        Menu.buildFromTemplate([
-            { label: '🔍 Inspecter', click: () => win.webContents.inspectElement(params.x, params.y) },
-            { label: '🔄 Actualiser', click: () => win.webContents.reload() },
-            { label: win.webContents.isDevToolsOpened() ? '❌ Fermer DevTools' : '🔧 DevTools', click: () => win.webContents.isDevToolsOpened() ? win.webContents.closeDevTools() : win.webContents.openDevTools({ mode: 'detach' }) }
-        ]).popup({ window: win });
+    bridge?.onStateChanged?.((nextState) => {
+      if (!nextState) return;
+      enabled = Boolean(nextState.enabled);
+      overlayState = { ...overlayState, ...nextState, minimized: overlayState.minimized };
+      rendreOverlay();
+      if (enabled) verifierEtCliquer();
     });
-}
+    verifierEtCliquer();
+  })();
 
-function toggleAutomation() {
-    automationEnabled = !automationEnabled;
-    updateMenu();
-    for (const win of BrowserWindow.getAllWindows()) {
-        if (!win.isDestroyed()) win.webContents.executeJavaScript(`window.__IG_AUTO_ENABLED__ = ${automationEnabled ? 'true' : 'false'};`).catch(() => {});
-    }
-}
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) setTimeout(verifierEtCliquer, 250);
+  });
+  window.addEventListener('focus', () => setTimeout(verifierEtCliquer, 250));
 
-function updateMenu() {
-    const geo = currentGeoInfo ? ` (${currentGeoInfo.country}/${currentGeoInfo.timezone})` : '';
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
-        { label: `🤖 ${instanceName} — MODE ${mode} [${automationEnabled ? 'AUTO' : 'PAUSE'}]${geo}`, enabled: false },
-        { label: `Proxy: ${currentProxy ? `${currentProxy.host}:${currentProxy.port}` : 'Direct'}`, enabled: false },
-        {
-            label: 'Actions',
-            submenu: [
-                { label: automationEnabled ? 'Pause' : 'Reprendre', click: toggleAutomation },
-                { label: 'Changer de proxy (Ctrl+P)', accelerator: 'Ctrl+P', click: () => rotateProxy(true) },
-                { label: 'Sauvegarder cookies pr.social', click: () => saveCookiesForHost(PLATFORM_HOST, COOKIES_PATH) },
-                { label: 'Sauvegarder cookies instagram.com', click: () => saveCookiesForHost(INSTAGRAM_HOST, IG_COOKIES_PATH) },
-                { role: 'quit', label: 'Quitter' }
-            ]
-        }
-    ]));
-}
-
-function registerSecondaryWindow(win) {
-    if (!win || win.isDestroyed() || win === mainWindow) return;
-    secondaryWindowsByWcId.set(win.webContents.id, win);
-    win.webContents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
-    attachContextMenu(win);
-    attachConsoleForwarding(win);
-    win.webContents.on('did-finish-load', async () => {
-        attachContextMenu(win);
-        attachConsoleForwarding(win);
-        if ((win.webContents.getURL() || '').includes(INSTAGRAM_HOST)) await saveCookiesForHost(INSTAGRAM_HOST, IG_COOKIES_PATH);
-        await injectRunner(win);
-    });
-    win.on('closed', () => {
-        secondaryWindowsByWcId.delete(win.webContents.id);
-        clearIgTimers(win.id);
-        if (youtubeWindow === win) youtubeWindow = null;
-        if (youtubeDirectWindow === win) { youtubeDirectWindow = null; if (onlyYoutubeMode) app.quit(); }
-    });
-}
-
-function openYoutubeDirect(url) {
-    if (youtubeDirectWindow && !youtubeDirectWindow.isDestroyed()) {
-        youtubeDirectWindow.loadURL(url);
-        if (youtubeShow) { youtubeDirectWindow.show(); youtubeDirectWindow.focus(); }
-        return;
-    }
-    youtubeDirectWindow = new BrowserWindow({
-        width: 1280, height: 720, show: false,
-        webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: false, preload: PRELOAD_PATH }
-    });
-    if (savedYouTubeConfig) {
-        try {
-            if (savedYouTubeConfig.maximized && youtubeShow) youtubeDirectWindow.maximize();
-            else youtubeDirectWindow.setBounds(savedYouTubeConfig);
-        } catch { youtubeDirectWindow.center(); }
-    } else youtubeDirectWindow.center();
-
-    youtubeDirectWindow.once('ready-to-show', () => { if (youtubeShow) youtubeDirectWindow.show(); });
-    registerSecondaryWindow(youtubeDirectWindow);
-    youtubeDirectWindow.loadURL(url);
-
-    if (youtubeForceCloseTimeout) clearTimeout(youtubeForceCloseTimeout);
-    if (!MANUAL_MODE) {
-        youtubeForceCloseTimeout = setTimeout(() => {
-            if (youtubeDirectWindow && !youtubeDirectWindow.isDestroyed()) youtubeDirectWindow.close();
-        }, MAX_TIME_IN_YOUTUBE);
-    }
-}
-
-async function createWindow() {
-    await loadWindowConfig();
-    await loadCookiesFromFile(COOKIES_PATH, PLATFORM_HOST);
-    await loadCookiesFromFile(IG_COOKIES_PATH, INSTAGRAM_HOST);
-
-    if (onlyYoutubeMode) {
-        openYoutubeDirect(YOUTUBE_HOME);
-        return;
-    }
-
-    mainWindow = new BrowserWindow({
-        width: 1200, height: 800, show: false,
-        webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: false, preload: PRELOAD_PATH }
-    });
-
-    if (savedMainConfig && mainShow) {
-        try {
-            if (savedMainConfig.maximized) mainWindow.maximize();
-            else mainWindow.setBounds(savedMainConfig);
-        } catch {}
-    }
-
-    mainWindow.once('ready-to-show', () => {
-        if (mainShow) mainWindow.show();
-        else mainWindow.hide();
-    });
-
-    attachContextMenu(mainWindow);
-    attachConsoleForwarding(mainWindow);
-    mainWindow.loadURL(TARGET_URL);
-
-    mainWindow.webContents.on('did-finish-load', async () => {
-        attachContextMenu(mainWindow);
-        attachConsoleForwarding(mainWindow);
-        freezeReloadInProgress = false;
-        const url = mainWindow.webContents.getURL() || '';
-        if (url.includes(PLATFORM_HOST)) await saveCookiesForHost(PLATFORM_HOST, COOKIES_PATH);
-        if (url.includes(INSTAGRAM_HOST)) await saveCookiesForHost(INSTAGRAM_HOST, IG_COOKIES_PATH);
-        await injectRunner(mainWindow);
-    });
-
-    mainWindow.webContents.setWindowOpenHandler(() => ({
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-            width: 1280, height: 720, show: youtubeShow,
-            webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: false, preload: PRELOAD_PATH }
-        }
-    }));
-
-    app.on('browser-window-created', (_e, win) => {
-        if (win !== mainWindow) {
-            youtubeWindow = win;
-            registerSecondaryWindow(win);
-        }
-    });
-}
-
-function startInactivityWatcher() {
-    if (inactivityWatcherInterval) return;
-    inactivityWatcherInterval = setInterval(() => {
-        if (!automationEnabled || freezeReloadInProgress) return;
-        const idleSec = Math.floor((Date.now() - lastLogTimestamp) / 1000);
-        if (idleSec >= 120 && mainWindow && !mainWindow.isDestroyed()) {
-            freezeReloadInProgress = true;
-            log('warning', `Inactivité ${idleSec}s → rechargement ${TARGET_URL}`);
-            mainWindow.reload();
-        }
-    }, 15000);
-}
-
-app.on('login', (_e, _wc, _req, authInfo, callback) => {
-    if (currentProxy && authInfo.isProxy && currentProxy.username) callback(currentProxy.username, currentProxy.password || '');
-});
-
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-
-app.whenReady().then(async () => {
-    updateMenu();
-    await loadProxyConfig();
-    await loadWaitDelay();
-    await createWindow();
-    startInactivityWatcher();
-    log('info', `Mode ${mode} (${MANUAL_MODE ? 'MANUEL' : 'AUTO'}) → ${TARGET_URL} [mainShow=${mainShow}, secShow=${youtubeShow}, onlySec=${onlyYoutubeMode}]`);
-});
+  new MutationObserver(() => verifierEtCliquer()).observe(document.body || document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['disabled', 'class', 'style']
+  });
+})();
