@@ -1,0 +1,16 @@
+{
+  "name": "ig-task-auto-electron",
+  "version": "1.0.0",
+  "description": "Application Electron pour automatiser le flux IG Task Auto sur pr.social/tasks",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:dev": "electron . --enable-logging"
+  },
+  "keywords": ["electron", "pr.social", "instagram", "task-automation"],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "electron": "^40.2.1"
+  }
+}
